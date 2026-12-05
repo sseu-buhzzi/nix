@@ -326,17 +326,15 @@ private:
     std::pair<PathLocks, std::filesystem::path> acquireOutputLock(const StorePath & path);
 
     /**
-     * Check that the hash and size of the NAR of an imported path match
-     * the `ValidPathInfo` provided by the caller.
+     * Check that the content staged at `tempPath` matches the NAR hash,
+     * size, and content address in `info`, then replace `realPath` with
+     * it and collect garbage.
      */
-    void checkNarHashAndSize(const ValidPathInfo & info, const HashResult & hashResult) const;
-
-    /**
-     * Check that the content of the store object at `info.path` matches
-     * its content address `info.ca`, if any. The content must already be
-     * in place in the store (but need not be registered yet).
-     */
-    void checkCAHash(const ValidPathInfo & info);
+    void checkAndCommitPathImport(
+        const ValidPathInfo & info,
+        const HashResult & hashResult,
+        const std::filesystem::path & tempPath,
+        const std::filesystem::path & realPath);
 
     /**
      * Common tail of the path importers: canonicalise metadata, dedupe,

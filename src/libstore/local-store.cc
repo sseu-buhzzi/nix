@@ -8,6 +8,8 @@
 #include "nix/store/realisation.hh"
 #include "nix/store/references.hh"
 #include "nix/util/callback.hh"
+#include "nix/util/source-accessor.hh"
+#include "nix/util/source-path.hh"
 #include "nix/util/topo-sort.hh"
 #include "nix/util/finally.hh"
 #include "nix/util/compression.hh"
@@ -1007,7 +1009,11 @@ std::pair<PathLocks, std::filesystem::path> LocalStore::acquireOutputLock(const 
     return {std::move(outputLock), std::move(realPath)};
 }
 
-void LocalStore::checkNarHashAndSize(const ValidPathInfo & info, const HashResult & hashResult) const
+void LocalStore::checkAndCommitPathImport(
+    const ValidPathInfo & info,
+    const HashResult & hashResult,
+    const std::filesystem::path & tempPath,
+    const std::filesystem::path & realPath)
 {
     if (hashResult.hash != info.narHash)
         throw Error(
@@ -1022,40 +1028,46 @@ void LocalStore::checkNarHashAndSize(const ValidPathInfo & info, const HashResul
             printStorePath(info.path),
             info.narSize,
             hashResult.numBytesDigested);
-}
 
-void LocalStore::checkCAHash(const ValidPathInfo & info)
-{
-    if (!info.ca)
-        return;
+    if (info.ca) {
+        const auto & [specifiedMethod, specifiedHash] = *info.ca;
 
-    const auto & [specifiedMetho, specifiedHash] = *info.ca;
+        const auto actualHash = [&]() -> Hash {
+            SourcePath sourcePath{makeFSSourceAccessor(tempPath)};
+            switch (auto fim = specifiedMethod.getFileIngestionMethod()) {
+            case FileIngestionMethod::Flat:
+            case FileIngestionMethod::NixArchive: {
+                HashModuloSink caSink{
+                    specifiedHash.algo,
+                    std::string{info.path.hashPart()},
+                };
+                dumpPath(sourcePath, caSink, static_cast<FileSerialisationMethod>(fim));
+                return caSink.finish().hash;
+            }
+            case FileIngestionMethod::Git:
+                return git::dumpHash(specifiedHash.algo, sourcePath).hash;
+            }
+            unreachable();
+        }();
 
-    const auto actualHash = [&]() -> Hash {
-        auto accessor = getFSAccessor(false);
-        const CanonPath path{info.path.to_string()};
-        switch (auto fim = specifiedMetho.getFileIngestionMethod()) {
-        case FileIngestionMethod::Flat:
-        case FileIngestionMethod::NixArchive: {
-            HashModuloSink caSink{
-                specifiedHash.algo,
-                std::string{info.path.hashPart()},
-            };
-            dumpPath({accessor, path}, caSink, static_cast<FileSerialisationMethod>(fim));
-            return caSink.finish().hash;
-        }
-        case FileIngestionMethod::Git:
-            return git::dumpHash(specifiedHash.algo, {accessor, path}).hash;
-        }
-        unreachable();
-    }();
+        if (specifiedHash != actualHash)
+            throw Error(
+                "ca hash mismatch importing path '%s';\n  specified: %s\n  got:       %s",
+                printStorePath(info.path),
+                specifiedHash.to_string(HashFormat::Nix32, true),
+                actualHash.to_string(HashFormat::Nix32, true));
+    }
 
-    if (specifiedHash != actualHash)
-        throw Error(
-            "ca hash mismatch importing path '%s';\n  specified: %s\n  got:       %s",
-            printStorePath(info.path),
-            specifiedHash.to_string(HashFormat::Nix32, true),
-            actualHash.to_string(HashFormat::Nix32, true));
+    /* Now that the content address / signed NAR contents is checked, we can move the path into place.
+       TODO: We should use atomic exchange (RENAME_EXCHANGE and renamex_np with RENAME_SWAP) if possible. */
+
+    /* Delete the path for good measure even if not repairing. */
+    deletePath(realPath);
+
+    /* Move the temporary path we restored above. */
+    moveFile(tempPath, realPath);
+
+    autoGC();
 }
 
 void LocalStore::finalisePathImport(
@@ -1096,8 +1108,12 @@ void LocalStore::addToStore(
             auto [outputLock, realPath] = acquireOutputLock(info.path);
 
             if (repair == Repair || !isValidPath(info.path)) {
-
-                deletePath(realPath);
+                /* We'll restore to a temporary location accessible only to us first, confirm that
+                   the narHash/narSize/ca match after restoration and only then move the path into
+                   the expected location. */
+                auto [tempDir, tempDirFd] = createTempDirInStore();
+                AutoDelete delTempDir(tempDir);
+                std::filesystem::path tempPath = tempDir / "x";
 
                 /* While restoring the path from the NAR, compute the hash
                 of the NAR. */
@@ -1106,14 +1122,15 @@ void LocalStore::addToStore(
                 TeeSource wrapperSource{source, hashSink};
 
                 narRead = true;
-                restorePath(realPath, wrapperSource, config->getLocalSettings().fsyncStorePaths);
+                restorePath(tempPath, wrapperSource, config->getLocalSettings().fsyncStorePaths);
 
                 const auto hashResult = hashSink.finish();
 
-                checkNarHashAndSize(info, hashResult);
-                checkCAHash(info);
+                checkAndCommitPathImport(info, hashResult, tempPath, realPath);
 
-                autoGC();
+                /* Clean up the staging directory. */
+                delTempDir.deletePath();
+                tempDirFd.close();
 
                 finalisePathImport(info, realPath, repair);
             }
@@ -1165,9 +1182,6 @@ bool LocalStore::addToStoreFromSourcePath(
 
         if (repair == Repair || !isValidPath(info.path)) {
 
-            deletePath(realPath);
-            autoGC();
-
             const auto [tempDir, tempDirFd] = createTempDirInStore();
             const AutoDelete delTempDir{tempDir};
             const auto tempPath = tempDir / "x";
@@ -1175,18 +1189,13 @@ bool LocalStore::addToStoreFromSourcePath(
             /* Copy the contents, using copy-on-write (reflink) when possible. */
             tryCopyPathCoW(srcPath, tempPath, config->getLocalSettings().fsyncStorePaths, filter);
 
+            const SourcePath sourcePath{makeFSSourceAccessor(tempPath)};
+
             /* The copy bypassed the NAR stream, so hash what we actually wrote
                and make sure it matches the expected `ValidPathInfo`. */
-            const auto hashResult = hashPath(
-                SourcePath{makeFSSourceAccessor(tempPath)}, FileSerialisationMethod::NixArchive, HashAlgorithm::SHA256);
+            const auto hashResult = hashPath(sourcePath, FileSerialisationMethod::NixArchive, HashAlgorithm::SHA256);
 
-            checkNarHashAndSize(info, hashResult);
-
-            moveFile(tempPath, realPath);
-
-            /* `checkCAHash()` reads the content from the store, so it has to run
-               after the copy has been moved into place. */
-            checkCAHash(info);
+            checkAndCommitPathImport(info, hashResult, tempPath, realPath);
 
             finalisePathImport(info, realPath, repair);
         }
