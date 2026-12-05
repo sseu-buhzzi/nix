@@ -161,7 +161,7 @@ expect 1 nix build -o "$TEST_ROOT/result" "$flake2Dir#bar" --no-update-lock-file
 nix build -o "$TEST_ROOT/result" "$flake2Dir#bar" --commit-lock-file
 [[ -e "$flake2Dir/flake.lock" ]]
 [[ -z $(git -C "$flake2Dir" diff main || echo failed) ]]
-[[ $(jq --indent 0 --compact-output . < "$flake2Dir/flake.lock") =~ ^'{"nodes":{"flake1":{"locked":{"lastModified":'.*',"narHash":"sha256-'.*'","ref":"refs/heads/master","rev":"'.*'","revCount":2,"type":"git","url":"file:///'.*'"},"original":{"id":"flake1","type":"indirect"}},"root":{"inputs":{"flake1":"flake1"}}},"root":"root","version":7}'$ ]]
+[[ $(jq --indent 0 --compact-output . < "$flake2Dir/flake.lock") =~ ^'{"nodes":{"":{"inputs":{"flake1":"/flake1"}},"/flake1":{"locked":{"lastModified":'.*',"narHash":"sha256-'.*'","ref":"refs/heads/master","rev":"'.*'","revCount":2,"type":"git","url":"file:///'.*'"},"original":{"id":"flake1","type":"indirect"}}},"root":"","version":7}'$ ]]
 
 # Rerunning the build should not change the lockfile.
 nix build -o "$TEST_ROOT/result" "$flake2Dir#bar"
@@ -301,7 +301,7 @@ cat > "$flake3Dir/flake.nix" <<EOF
 EOF
 
 nix flake lock "$flake3Dir"
-[[ $(jq -c .nodes.root.inputs.bar "$flake3Dir/flake.lock") = '["foo"]' ]]
+[[ $(jq -c '.nodes[""].inputs.bar' "$flake3Dir/flake.lock") = '["foo"]' ]]
 
 cat > "$flake3Dir/flake.nix" <<EOF
 {
@@ -313,7 +313,7 @@ cat > "$flake3Dir/flake.nix" <<EOF
 EOF
 
 nix flake lock "$flake3Dir"
-[[ $(jq -c .nodes.root.inputs.bar "$flake3Dir/flake.lock") = '["flake2","flake1"]' ]]
+[[ $(jq -c '.nodes[""].inputs.bar' "$flake3Dir/flake.lock") = '["flake2","flake1"]' ]]
 
 cat > "$flake3Dir/flake.nix" <<EOF
 {
@@ -325,7 +325,7 @@ cat > "$flake3Dir/flake.nix" <<EOF
 EOF
 
 nix flake lock "$flake3Dir"
-[[ $(jq -c .nodes.root.inputs.bar "$flake3Dir/flake.lock") = '["flake2"]' ]]
+[[ $(jq -c '.nodes[""].inputs.bar' "$flake3Dir/flake.lock") = '["flake2"]' ]]
 
 # Test overriding inputs of inputs.
 writeTrivialFlake "$flake7Dir"
@@ -345,7 +345,7 @@ cat > "$flake3Dir/flake.nix" <<EOF
 EOF
 
 nix flake lock "$flake3Dir"
-[[ $(jq .nodes.flake1.locked.url "$flake3Dir/flake.lock") =~ flake7 ]]
+[[ $(jq '.nodes["/flake2/flake1"].locked.url' "$flake3Dir/flake.lock") =~ flake7 ]]
 
 cat > "$flake3Dir/flake.nix" <<EOF
 {
@@ -359,8 +359,8 @@ EOF
 
 nix flake update --flake "$flake3Dir"
 # shellcheck disable=SC2076
-[[ $(jq -c .nodes.flake2.inputs.flake1 "$flake3Dir/flake.lock") =~ '["foo"]' ]]
-[[ $(jq .nodes.foo.locked.url "$flake3Dir/flake.lock") =~ flake7 ]]
+[[ $(jq -c '.nodes["/flake2"].inputs.flake1' "$flake3Dir/flake.lock") =~ '["foo"]' ]]
+[[ $(jq '.nodes["/foo"].locked.url' "$flake3Dir/flake.lock") =~ flake7 ]]
 
 # Test git+file with bare repo.
 rm -rf "$flakeGitBare"
@@ -393,13 +393,13 @@ expectStderr 102 nix build -o "$TEST_ROOT"/result "file://$TEST_ROOT/flake.tar.g
 # Test --override-input.
 git -C "$flake3Dir" reset --hard
 nix flake lock "$flake3Dir" --override-input flake2/flake1 file://"$TEST_ROOT"/flake.tar.gz -vvvvv
-[[ $(jq .nodes.flake1_2.locked.url "$flake3Dir/flake.lock") =~ flake.tar.gz ]]
+[[ $(jq '.nodes["/flake2/flake1"].locked.url' "$flake3Dir/flake.lock") =~ flake.tar.gz ]]
 
 nix flake lock "$flake3Dir" --override-input flake2/flake1 flake1
-[[ $(jq -r .nodes.flake1_2.locked.rev "$flake3Dir/flake.lock") =~ $hash2 ]]
+[[ $(jq -r '.nodes["/flake2/flake1"].locked.rev' "$flake3Dir/flake.lock") =~ $hash2 ]]
 
 nix flake lock "$flake3Dir" --override-input flake2/flake1 flake1/master/"$hash1"
-[[ $(jq -r .nodes.flake1_2.locked.rev "$flake3Dir/flake.lock") =~ $hash1 ]]
+[[ $(jq -r '.nodes["/flake2/flake1"].locked.rev' "$flake3Dir/flake.lock") =~ $hash1 ]]
 
 # Test that --override-input with empty input path is rejected (issue #14816).
 expectStderr 1 nix flake lock "$flake3Dir" --override-input '' . | grepQuiet -- "--override-input was passed a zero-length input path, which would refer to the flake itself, not an input"
@@ -409,10 +409,10 @@ expectStderr 1 nix flake lock "$flake3Dir" --update-input '' | grepQuiet -- "--u
 
 # Test --update-input.
 nix flake lock "$flake3Dir"
-[[ $(jq -r .nodes.flake1_2.locked.rev "$flake3Dir/flake.lock") = "$hash1" ]]
+[[ $(jq -r '.nodes["/flake2/flake1"].locked.rev' "$flake3Dir/flake.lock") = "$hash1" ]]
 
 nix flake update flake2/flake1 --flake "$flake3Dir"
-[[ $(jq -r .nodes.flake1_2.locked.rev "$flake3Dir/flake.lock") =~ $hash2 ]]
+[[ $(jq -r '.nodes["/flake2/flake1"].locked.rev' "$flake3Dir/flake.lock") =~ $hash2 ]]
 
 # Test that 'nix flake update' with empty input path is rejected.
 expectStderr 1 nix flake update '' --flake "$flake3Dir" | grepQuiet -- "input path to be updated cannot be zero-length; it would refer to the flake itself, not an input"
@@ -420,12 +420,12 @@ expectStderr 1 nix flake update '' --flake "$flake3Dir" | grepQuiet -- "input pa
 # Test updating multiple inputs.
 nix flake lock "$flake3Dir" --override-input flake1 flake1/master/"$hash1"
 nix flake lock "$flake3Dir" --override-input flake2/flake1 flake1/master/"$hash1"
-[[ $(jq -r .nodes.flake1.locked.rev "$flake3Dir/flake.lock") =~ $hash1 ]]
-[[ $(jq -r .nodes.flake1_2.locked.rev "$flake3Dir/flake.lock") =~ $hash1 ]]
+[[ $(jq -r '.nodes["/flake1"].locked.rev' "$flake3Dir/flake.lock") =~ $hash1 ]]
+[[ $(jq -r '.nodes["/flake2/flake1"].locked.rev' "$flake3Dir/flake.lock") =~ $hash1 ]]
 
 nix flake update flake1 flake2/flake1 --flake "$flake3Dir"
-[[ $(jq -r .nodes.flake1.locked.rev "$flake3Dir/flake.lock") =~ $hash2 ]]
-[[ $(jq -r .nodes.flake1_2.locked.rev "$flake3Dir/flake.lock") =~ $hash2 ]]
+[[ $(jq -r '.nodes["/flake1"].locked.rev' "$flake3Dir/flake.lock") =~ $hash2 ]]
+[[ $(jq -r '.nodes["/flake2/flake1"].locked.rev' "$flake3Dir/flake.lock") =~ $hash2 ]]
 
 # Test 'nix flake metadata --json'.
 nix flake metadata "$flake3Dir" --json | jq .
@@ -482,7 +482,7 @@ git -C "$flake3Dir" commit flake.nix -m 'bla'
 
 rm "$flake3Dir/flake.lock"
 nix flake lock "$flake3Dir"
-[[ "$(nix flake metadata --json "$flake3Dir" | jq -r .locks.nodes.flake1.locked.rev)" = "$newFlake1Rev" ]]
+[[ "$(nix flake metadata --json "$flake3Dir" | jq -r '.locks.nodes["/flake2/flake1"].locked.rev')" = "$newFlake1Rev" ]]
 
 cat > "$flake3Dir/flake.nix" <<EOF
 {
@@ -493,7 +493,7 @@ cat > "$flake3Dir/flake.nix" <<EOF
 }
 EOF
 
-[[ "$(nix flake metadata --json "$flake3Dir" | jq -r .locks.nodes.flake1.locked.rev)" = "$prevFlake1Rev" ]]
+[[ "$(nix flake metadata --json "$flake3Dir" | jq -r '.locks.nodes["/flake2/flake1"].locked.rev')" = "$prevFlake1Rev" ]]
 
 baseDir=$TEST_ROOT/$RANDOM
 subdirFlakeDir1=$baseDir/foo1

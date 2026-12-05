@@ -93,9 +93,9 @@ newLock="$(cat "$flakeFollowsA/flake.lock")"
 
 diff <(echo "$newLock") <(echo "$oldLock")
 
-[[ $(jq -c .nodes.B.inputs.C "$flakeFollowsA"/flake.lock) = '"C"' ]]
-[[ $(jq -c .nodes.B.inputs.foobar "$flakeFollowsA"/flake.lock) = '["foobar"]' ]]
-[[ $(jq -c .nodes.C.inputs.foobar "$flakeFollowsA"/flake.lock) = '["B","foobar"]' ]]
+[[ $(jq -c '.nodes["/B"].inputs.C' "$flakeFollowsA"/flake.lock) = '"/B/C"' ]]
+[[ $(jq -c '.nodes["/B"].inputs.foobar' "$flakeFollowsA"/flake.lock) = '["foobar"]' ]]
+[[ $(jq -c '.nodes["/B/C"].inputs.foobar' "$flakeFollowsA"/flake.lock) = '["B","foobar"]' ]]
 
 # Ensure removing follows from flake.nix removes them from the lockfile
 
@@ -114,8 +114,8 @@ EOF
 
 nix flake lock "$flakeFollowsA"
 
-[[ $(jq -c .nodes.B.inputs.foobar "$flakeFollowsA"/flake.lock) = '"foobar"' ]]
-jq -r -c '.nodes | keys | .[]' "$flakeFollowsA"/flake.lock | grep "^foobar$"
+[[ $(jq -c '.nodes["/B"].inputs.foobar' "$flakeFollowsA"/flake.lock) = '"/B/foobar"' ]]
+jq -r -c '.nodes | keys | .[]' "$flakeFollowsA"/flake.lock | grep "^/B/foobar$"
 
 # Check that path: inputs cannot escape from their root.
 cat > "$flakeFollowsA"/flake.nix <<EOF
@@ -353,13 +353,13 @@ git -C "$flakeFollowsCustomUrlA" add flake.nix flakeB/flake.nix \
 
 # lock "original" entry should contain overridden url
 json=$(nix flake metadata "$flakeFollowsCustomUrlA" --json)
-[[ $(echo "$json" | jq -r .locks.nodes.C.original.path) = './flakeB/flakeD' ]]
+[[ $(echo "$json" | jq -r '.locks.nodes["/B/C"].original.path') = './flakeB/flakeD' ]]
 rm "$flakeFollowsCustomUrlA"/flake.lock
 
 # if override-input is specified, lock "original" entry should contain original url
 json=$(nix flake metadata "$flakeFollowsCustomUrlA" --override-input B/C "$flakeFollowsCustomUrlD" --json)
-echo "$json" | jq .locks.nodes.C.original
-[[ $(echo "$json" | jq -r .locks.nodes.C.original.path) = './flakeC' ]]
+echo "$json" | jq '.locks.nodes["/B/C"].original'
+[[ $(echo "$json" | jq -r '.locks.nodes["/B/C"].original.path') = './flakeC' ]]
 
 # Test deep overrides, e.g. `inputs.B.inputs.C.inputs.D.follows = ...`.
 
@@ -389,7 +389,7 @@ EOF
 
 nix flake lock "$flakeFollowsA"
 
-[[ $(jq -c .nodes.C.inputs.D "$flakeFollowsA"/flake.lock) = '["D"]' ]]
+[[ $(jq -c '.nodes["/B/C"].inputs.D' "$flakeFollowsA"/flake.lock) = '["D"]' ]]
 
 # Test overlapping flake follows: B has D follow C/D, while A has B/C follow C
 
@@ -418,7 +418,7 @@ EOF
 # bug was not triggered without recreating the lockfile
 nix flake lock "$flakeFollowsA" --recreate-lock-file
 
-[[ $(jq -c .nodes.B.inputs.D "$flakeFollowsA"/flake.lock) = '["B","C","D"]' ]]
+[[ $(jq -c '.nodes["/B"].inputs.D' "$flakeFollowsA"/flake.lock) = '["B","C","D"]' ]]
 
 # Check that you can't have both a flakeref and a follows attribute on an input.
 cat <<EOF > "$flakeFollowsB"/flake.nix

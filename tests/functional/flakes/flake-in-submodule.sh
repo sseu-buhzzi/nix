@@ -109,7 +109,7 @@ git -C "$otherRepo" add flake.nix
 # The first call should refetch the root repo...
 expectStderr 0 nix eval --raw "$otherRepo#foo" -vvvvv | grepQuiet "refetching"
 
-[[ $(jq .nodes.root_2.locked.submodules "$otherRepo/flake.lock") == true ]]
+[[ $(jq '.nodes["/root"].locked.submodules' "$otherRepo/flake.lock") == true ]]
 
 # ... but the second call should have 'submodules = true' in flake.lock, so it should not refetch.
 rm -rf "$TEST_HOME/.cache"
@@ -135,5 +135,5 @@ git -C "$rootRepo" commit -m "Add subRepo input"
   cd "$rootRepo"
   # The submodule must be locked to the relative path,
   # _not_ the absolute path:
-  [[ $(nix flake metadata --json | jq -r .locks.nodes.subRepo.locked.url) = "file:./submodule" ]]
+  [[ $(nix flake metadata --json | jq -r '.locks.nodes["/subRepo"].locked.url') = "file:./submodule" ]]
 )

@@ -1,7 +1,5 @@
-#include <boost/unordered/unordered_flat_set.hpp>
 #include <nlohmann/json.hpp>
 #include <assert.h>
-#include <boost/unordered/unordered_flat_set_fwd.hpp>
 #include <nlohmann/detail/iterators/iter_impl.hpp>
 #include <nlohmann/detail/iterators/iteration_proxy.hpp>
 #include <nlohmann/json_fwd.hpp>
@@ -190,22 +188,13 @@ std::pair<nlohmann::json, LockFile::KeyMap> LockFile::toJSON() const
 {
     nlohmann::json nodes;
     KeyMap nodeKeys;
-    boost::unordered_flat_set<std::string> keys;
 
+    /* The root node gets the empty key; every other node gets "/"
+       followed by the input attribute path that first reached it. */
     auto dumpNode = [&](this auto & dumpNode, std::string key, ref<const Node> node) -> std::string {
         auto k = nodeKeys.find(node);
         if (k != nodeKeys.end())
             return k->second;
-
-        if (!keys.insert(key).second) {
-            for (int n = 2;; ++n) {
-                auto k = fmt("%s_%d", key, n);
-                if (keys.insert(k).second) {
-                    key = k;
-                    break;
-                }
-            }
-        }
 
         nodeKeys.insert_or_assign(node, key);
 
@@ -215,7 +204,7 @@ std::pair<nlohmann::json, LockFile::KeyMap> LockFile::toJSON() const
             auto inputs = nlohmann::json::object();
             for (auto & i : node->inputs) {
                 if (auto child = std::get_if<0>(&i.second)) {
-                    inputs[i.first] = dumpNode(i.first, *child);
+                    inputs[i.first] = dumpNode(key + "/" + i.first, *child);
                 } else if (auto follows = std::get_if<1>(&i.second)) {
                     auto arr = nlohmann::json::array();
                     for (auto & x : *follows)
@@ -247,7 +236,7 @@ std::pair<nlohmann::json, LockFile::KeyMap> LockFile::toJSON() const
 
     nlohmann::json json;
     json["version"] = 7;
-    json["root"] = dumpNode("root", root);
+    json["root"] = dumpNode("", root);
     json["nodes"] = std::move(nodes);
 
     return {json, std::move(nodeKeys)};
