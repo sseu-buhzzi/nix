@@ -69,24 +69,24 @@ EOF
 
     # Non-flake inputs whose extension doesn’t match a known archive format should
     # not be unpacked by default
-    assert (nodes.no_ext_default_no_unpack.locked.type == "file");
-    assert (nodes.no_ext_default_no_unpack.locked.unpack or false == false);
-    assert (nodes.no_ext_default_no_unpack.locked.narHash == "$input_tarball_hash");
+    assert (nodes."/no_ext_default_no_unpack".locked.type == "file");
+    assert (nodes."/no_ext_default_no_unpack".locked.unpack or false == false);
+    assert (nodes."/no_ext_default_no_unpack".locked.narHash == "$input_tarball_hash");
 
     # For backwards compatibility, flake inputs that correspond to the
     # old 'tarball' fetcher should still have their type set to 'tarball'
-    assert (nodes.tarball_default_unpack.locked.type == "tarball");
+    assert (nodes."/tarball_default_unpack".locked.type == "tarball");
     # Unless explicitely specified, the 'unpack' parameter shouldn’t appear here
     # because that would break older Nix versions
-    assert (!nodes.tarball_default_unpack.locked ? unpack);
-    assert (nodes.tarball_default_unpack.locked.narHash == "$input_directory_hash");
+    assert (!nodes."/tarball_default_unpack".locked ? unpack);
+    assert (nodes."/tarball_default_unpack".locked.narHash == "$input_directory_hash");
 
     # Explicitely passing the unpack parameter should enforce the desired behavior
-    assert (nodes.no_ext_explicit_unpack.locked.narHash == nodes.tarball_default_unpack.locked.narHash);
-    assert (nodes.tarball_explicit_no_unpack.locked.narHash == nodes.no_ext_default_no_unpack.locked.narHash);
+    assert (nodes."/no_ext_explicit_unpack".locked.narHash == nodes."/tarball_default_unpack".locked.narHash);
+    assert (nodes."/tarball_explicit_no_unpack".locked.narHash == nodes."/no_ext_default_no_unpack".locked.narHash);
 
     # Flake inputs should always be tarballs
-    assert (nodes.flake_no_ext.locked.type == "tarball");
+    assert (nodes."/flake_no_ext".locked.type == "tarball");
 
     true
 EOF
