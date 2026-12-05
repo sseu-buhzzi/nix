@@ -281,6 +281,22 @@ public:
 
     void addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs) override;
 
+    StorePath addToStore(
+        std::string_view name,
+        const SourcePath & path,
+        ContentAddressMethod method,
+        HashAlgorithm hashAlgo,
+        const StorePathSet & references,
+        PathFilter & filter,
+        RepairFlag repair) override;
+
+    bool addToStoreFromSourcePath(
+        const ValidPathInfo & info,
+        const SourcePath & srcPath,
+        RepairFlag repair,
+        CheckSigsFlag checkSigs,
+        PathFilter & filter) override;
+
     StorePath addToStoreFromDump(
         Source & dump,
         std::string_view name,
@@ -293,6 +309,38 @@ public:
     void addTempRoot(const StorePath & path) override;
 
 private:
+
+    /**
+     * Shared prologue of the path importers: reject an untrusted signature
+     * (when `checkSigs` is set) and add a temporary GC root for the path.
+     */
+    void preparePathImport(const ValidPathInfo & info, CheckSigsFlag checkSigs);
+
+    /**
+     * Acquire the lock on the output store path `path`, unless we already
+     * hold one (e.g. when called from a build hook, whose parent process
+     * already acquired the lock). Returns the lock together with the
+     * corresponding real store path. The lock is released on destruction
+     * unless `setDeletion(true)` is called on it.
+     */
+    std::pair<PathLocks, std::filesystem::path> acquireOutputLock(const StorePath & path);
+
+    /**
+     * Check that the content staged at `tempPath` matches the NAR hash,
+     * size, and content address in `info`, then replace `realPath` with
+     * it and collect garbage.
+     */
+    void checkAndCommitPathImport(
+        const ValidPathInfo & info,
+        const HashResult & hashResult,
+        const std::filesystem::path & tempPath,
+        const std::filesystem::path & realPath);
+
+    /**
+     * Common tail of the path importers: canonicalise metadata, dedupe,
+     * fsync if configured, and register the path as valid.
+     */
+    void finalisePathImport(const ValidPathInfo & info, const std::filesystem::path & realPath, RepairFlag repair);
 
     void createTempRootsFile();
 

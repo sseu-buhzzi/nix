@@ -7,6 +7,7 @@
 #include "nix/store/derivations.hh"
 #include "nix/store/store-api.hh"
 #include "nix/store/store-open.hh"
+#include "nix/store/local-fs-store.hh"
 #include "nix/util/util.hh"
 #include "nix/store/nar-info-disk-cache.hh"
 #include "nix/util/thread-pool.hh"
@@ -116,13 +117,13 @@ StorePath Store::followLinksToStorePath(std::string_view path) const
 }
 
 StorePath Store::addToStore(
-    std::string_view name,
+    const std::string_view name,
     const SourcePath & path,
-    ContentAddressMethod method,
-    HashAlgorithm hashAlgo,
+    const ContentAddressMethod method,
+    const HashAlgorithm hashAlgo,
     const StorePathSet & references,
     PathFilter & filter,
-    RepairFlag repair)
+    const RepairFlag repair)
 {
     FileSerialisationMethod fsm;
     switch (method.getFileIngestionMethod()) {
@@ -138,11 +139,14 @@ StorePath Store::addToStore(
         break;
     }
     std::optional<StorePath> storePath;
-    auto sink = sourceToSink([&](Source & source) {
+    /* `LocalStore` overrides this to try a copy-on-write import first;
+       this base implementation always serialises to NAR. */
+    const auto sink = sourceToSink([&](Source & source) {
         LengthSource lengthSource(source);
         storePath = addToStoreFromDump(lengthSource, name, fsm, method, hashAlgo, references, repair);
         if (settings.warnLargePathThreshold && lengthSource.total >= settings.warnLargePathThreshold)
-            warn("copied large path '%s' to the store (%s)", path, renderSize(lengthSource.total));
+            warn(
+                "copied large path '%s' to the store (%s)", path, renderSize(static_cast<int64_t>(lengthSource.total)));
     });
     dumpPath(path, *sink, fsm, filter);
     sink->finish();
@@ -261,12 +265,14 @@ digraph graphname {
 }
 */
 ValidPathInfo Store::addToStoreSlow(
-    std::string_view name,
+    const std::string_view name,
     const SourcePath & srcPath,
-    ContentAddressMethod method,
-    HashAlgorithm hashAlgo,
+    const ContentAddressMethod method,
+    const HashAlgorithm hashAlgo,
     const StorePathSet & references,
-    std::optional<Hash> expectedCAHash)
+    const std::optional<Hash> & expectedCAHash,
+    PathFilter & filter,
+    const RepairFlag repair)
 {
     HashSink narHashSink{HashAlgorithm::SHA256};
     HashSink caHashSink{hashAlgo};
@@ -284,7 +290,7 @@ ValidPathInfo Store::addToStoreSlow(
     /* Functionally, this means that fileSource will yield the content of
        srcPath. The fact that we use scratchpadSink as a temporary buffer here
        is an implementation detail. */
-    auto fileSource = sinkToSource([&](Sink & scratchpadSink) { srcPath.dumpPath(scratchpadSink); });
+    const auto fileSource = sinkToSource([&](Sink & scratchpadSink) { srcPath.dumpPath(scratchpadSink, filter); });
 
     /* tapped provides the same data as fileSource, but we also write all the
        information to narSink. */
@@ -292,8 +298,8 @@ ValidPathInfo Store::addToStoreSlow(
 
     NullFileSystemObjectSink blank;
     auto & parseSink = method.getFileIngestionMethod() == FileIngestionMethod::Flat
-                           ? (FileSystemObjectSink &) fileSink
-                           : (FileSystemObjectSink &) blank; // for recursive or git we do recursive
+                           ? static_cast<FileSystemObjectSink &>(fileSink)
+                           : static_cast<FileSystemObjectSink &>(blank); // for recursive or git we do recursive
 
     /* The information that flows from tapped (besides being replicated in
        narSink), is now put in parseSink. */
@@ -303,9 +309,9 @@ ValidPathInfo Store::addToStoreSlow(
        finish. */
     auto [narHash, narSize] = narHashSink.finish();
 
-    auto hash = method == ContentAddressMethod::Raw::NixArchive && hashAlgo == HashAlgorithm::SHA256 ? narHash
-                : method == ContentAddressMethod::Raw::Git ? git::dumpHash(hashAlgo, srcPath).hash
-                                                           : caHashSink.finish().hash;
+    const auto hash = method == ContentAddressMethod::Raw::NixArchive && hashAlgo == HashAlgorithm::SHA256 ? narHash
+                      : method == ContentAddressMethod::Raw::Git ? git::dumpHash(hashAlgo, srcPath, filter).hash
+                                                                 : caHashSink.finish().hash;
 
     if (expectedCAHash && expectedCAHash != hash)
         throw Error("hash mismatch for '%s'", srcPath);
@@ -323,12 +329,29 @@ ValidPathInfo Store::addToStoreSlow(
         narHash);
     info.narSize = narSize;
 
-    if (!isValidPath(info.path)) {
-        auto source = sinkToSource([&](Sink & scratchpadSink) { srcPath.dumpPath(scratchpadSink); });
-        addToStore(info, *source);
+    if (repair || !isValidPath(info.path)) {
+        /* Try a copy-on-write import first. If the store cannot do that,
+           fall back to the NAR-based `addToStore()`. */
+        if (!addToStoreFromSourcePath(info, srcPath, repair, CheckSigs, filter)) {
+            const auto source = sinkToSource([&](Sink & scratchpadSink) { srcPath.dumpPath(scratchpadSink, filter); });
+            addToStore(info, *source, repair, CheckSigs);
+        }
     }
 
     return info;
+}
+
+/**
+ * Try to add the contents of `path` to the store using copy-on-write.
+ *
+ * This is the default implementation, which does not support CoW: it
+ * returns `false` and leaves the store unchanged, so the caller must
+ * perform a normal NAR-based import.
+ */
+bool Store::addToStoreFromSourcePath(
+    const ValidPathInfo &, const SourcePath &, const RepairFlag, const CheckSigsFlag, PathFilter &)
+{
+    return false;
 }
 
 void Store::narFromPath(const StorePath & path, Sink & sink)
@@ -959,6 +982,19 @@ void copyStorePath(
         info = info2;
     }
 
+    /* If the source store exposes a local file-system accessor, try a
+       copy-on-write import. Otherwise (or if the destination store does
+       not support CoW), fall back to copying the NAR. */
+    if (auto * const localSrcStore = dynamic_cast<LocalFSStore *>(&srcStore)) {
+        if (const auto accessor = localSrcStore->getFSAccessor(storePath)) {
+            if (dstStore.addToStoreFromSourcePath(
+                    *info, SourcePath{ref{accessor}}, repair, checkSigs, defaultPathFilter)) {
+                act.progress(info->narSize, info->narSize);
+                return;
+            }
+        }
+    }
+
     auto source = sinkToSource(
         [&](Sink & sink) {
             LambdaSink progressSink([&](std::string_view data) {
@@ -1019,15 +1055,15 @@ std::map<StorePath, StorePath> copyPaths(
     Store & srcStore,
     Store & dstStore,
     const StorePathSet & storePaths,
-    RepairFlag repair,
-    CheckSigsFlag checkSigs,
-    SubstituteFlag substitute)
+    const RepairFlag repair,
+    const CheckSigsFlag checkSigs,
+    const SubstituteFlag substitute)
 {
-    auto valid = dstStore.queryValidPaths(storePaths, substitute);
+    const auto valid = dstStore.queryValidPaths(storePaths, substitute);
 
     StorePathSet missing;
     for (auto & path : storePaths)
-        if (!valid.count(path))
+        if (!valid.contains(path))
             missing.insert(path);
 
     Activity act(*logger, lvlInfo, actCopyPaths, fmt("copying %d paths", missing.size()));
@@ -1035,7 +1071,7 @@ std::map<StorePath, StorePath> copyPaths(
     // In the general case, `addMultipleToStore` requires a sorted list of
     // store paths to add, so sort them right now
     auto sortedMissing = srcStore.topoSortPaths(missing);
-    std::reverse(sortedMissing.begin(), sortedMissing.end());
+    std::ranges::reverse(sortedMissing);
 
     std::map<StorePath, StorePath> pathsMap;
     for (auto & path : storePaths)
@@ -1044,7 +1080,7 @@ std::map<StorePath, StorePath> copyPaths(
     Store::PathsSource pathsToCopy;
 
     auto computeStorePathForDst = [&](const ValidPathInfo & currentPathInfo) -> StorePath {
-        auto storePathForSrc = currentPathInfo.path;
+        const auto storePathForSrc = currentPathInfo.path;
         auto storePathForDst = storePathForSrc;
         if (currentPathInfo.ca && currentPathInfo.references.empty()) {
             storePathForDst = dstStore.makeFixedOutputPathFromCA(
@@ -1061,7 +1097,19 @@ std::map<StorePath, StorePath> copyPaths(
         return storePathForDst;
     };
 
-    for (auto & missingPath : sortedMissing) {
+    auto makePathActivity = [&](const StorePath & path) -> Activity {
+        const auto & srcCfg = srcStore.config;
+        const auto & dstCfg = dstStore.config;
+        const auto storePathS = srcStore.printStorePath(path);
+        return Activity(
+            *logger,
+            lvlInfo,
+            actCopyPath,
+            makeCopyPathMessage(srcCfg, dstCfg, storePathS),
+            {storePathS, srcCfg.getHumanReadableURI(), dstCfg.getHumanReadableURI()});
+    };
+
+    for (const auto & missingPath : sortedMissing) {
         auto info = srcStore.queryPathInfo(missingPath);
 
         auto storePathForDst = computeStorePathForDst(*info);
@@ -1069,25 +1117,36 @@ std::map<StorePath, StorePath> copyPaths(
 
         ValidPathInfo infoForDst = *info;
         infoForDst.path = storePathForDst;
+        /* Copied paths are not ultimately trusted. Normally done by
+           `addMultipleToStore`, which the CoW fast path below bypasses. */
+        infoForDst.ultimate = false;
+
+        /* If the source store exposes a local file-system accessor, try a
+           copy-on-write import. Otherwise (or if the destination store does
+           not support CoW), fall back to copying the NAR below. */
+        if (auto * const localSrcStore = dynamic_cast<LocalFSStore *>(&srcStore)) {
+            if (const auto accessor = localSrcStore->getFSAccessor(missingPath)) {
+                const auto pathAct = makePathActivity(missingPath);
+                const PushActivity pact(pathAct.id);
+
+                if (dstStore.addToStoreFromSourcePath(
+                        infoForDst, SourcePath{ref{accessor}}, repair, checkSigs, defaultPathFilter)) {
+                    pathAct.progress(infoForDst.narSize, infoForDst.narSize);
+                    continue;
+                }
+            }
+        }
 
         auto source = sinkToSource([&, narSize = info->narSize](Sink & sink) {
             // We can reasonably assume that the copy will happen whenever we
             // read the path, so log something about that at that point
             uint64_t total = 0;
-            const auto & srcCfg = srcStore.config;
-            const auto & dstCfg = dstStore.config;
-            auto storePathS = srcStore.printStorePath(missingPath);
-            Activity act(
-                *logger,
-                lvlInfo,
-                actCopyPath,
-                makeCopyPathMessage(srcCfg, dstCfg, storePathS),
-                {storePathS, srcCfg.getHumanReadableURI(), dstCfg.getHumanReadableURI()});
-            PushActivity pact(act.id);
+            const auto pathAct = makePathActivity(missingPath);
+            const PushActivity pact(pathAct.id);
 
-            LambdaSink progressSink([&](std::string_view data) {
+            LambdaSink progressSink([&](const std::string_view data) {
                 total += data.size();
-                act.progress(total, narSize);
+                pathAct.progress(total, narSize);
             });
             TeeSink tee{sink, progressSink};
 
